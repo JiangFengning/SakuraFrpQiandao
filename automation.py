@@ -14,6 +14,33 @@ logger = logging.getLogger(__name__)
 
 class CheckInAutomation:
     """签到自动化主类"""
+
+    # 签到按钮可能的文案（站点改版后可能变化，按顺序尝试）
+    CHECKIN_BUTTON_SELECTORS = (
+        "button:has-text('点击这里签到')",
+        "button:has-text('点击签到')",
+        "button:has-text('立即签到')",
+        "a:has-text('点击这里签到')",
+        "a:has-text('点击签到')",
+    )
+
+    # 明确的「今日已签到」文案，命中即视为今日已签到
+    SIGNED_TEXTS = (
+        "今天已经签到过啦",
+        "今天已签到",
+        "今日已签到",
+        "签到成功",
+    )
+
+    # 泛化的「已签到」特征，仅在签到按钮消失或不可点击时才认定为已签到
+    SIGNED_HINTS = (
+        "已经签到过",
+        "已签到",
+        "签到过啦",
+        "明天再来",
+        "明日再来",
+    )
+
     def __init__(self, config: Config):
         self.config = config
         try:
@@ -212,37 +239,36 @@ class CheckInAutomation:
             logger.info(f"验证码尝试 {attempt}/{self.max_retries}")
             try:
                 # 查找签到按钮
-                check_in_button = None
-                try:
-                    check_in_button = page.locator("button", has_text="点击这里签到")
-                    check_in_button.wait_for(state="visible")
-                    logger.info("找到签到按钮")
-                except PlaywrightTimeoutError:
-                    # 检查是否已签到
-                    try:
-                        page.locator("p", has_text="今天已经签到过啦").wait_for(
-                            state="visible",
-                            timeout=2000,
-                        )
+                check_in_button = self._find_checkin_button(page)
+                if check_in_button is None:
+                    # 按钮已消失：判断是否为改版后的「已签到」状态
+                    if self._is_signed(page):
                         logger.info("今日已签到")
                         return True
-                    except PlaywrightTimeoutError:
-                        logger.error("未找到签到按钮或已签到标识")
-                        return False
 
-                # 点击签到按钮
-                if check_in_button:
-                    logger.info("点击签到按钮...")
-                    check_in_button.click()
-                    self.simulator.random_sleep(2, 4)
-
-                    # 处理验证码
-                    self.captcha_handler.handle_geetest_captcha(page)
+                    # 页面可能还在渲染，刷新后再确认一次
+                    logger.warning("未找到签到按钮，刷新页面确认签到状态...")
                     page.reload(wait_until="domcontentloaded")
-                    time.sleep(5)
-                    continue
+                    if self._wait_for_signed_state(page, timeout=15):
+                        logger.info("今日已签到")
+                        return True
+                    logger.error("未找到签到按钮或已签到标识")
+                    return False
 
-                return False
+                logger.info("找到签到按钮")
+                logger.info("点击签到按钮...")
+                check_in_button.click()
+                self.simulator.random_sleep(2, 4)
+
+                # 处理验证码
+                self.captcha_handler.handle_geetest_captcha(page)
+                page.reload(wait_until="domcontentloaded")
+
+                if self._wait_for_signed_state(page, timeout=15):
+                    logger.info("✓ 签到成功")
+                    return True
+                logger.warning("验证码流程完成，但未检测到已签到状态，准备重试")
+                continue
 
             except ModelApiError:
                 raise
@@ -253,4 +279,45 @@ class CheckInAutomation:
                 logger.error(f"签到过程出错: {e}", exc_info=True)
                 return False
         logger.info("已达到最大重试次数")
+        return False
+
+    def _find_checkin_button(self, page: Page, timeout: float = 10):
+        """查找可点击的签到按钮，返回 Locator；找不到则返回 None。"""
+        deadline = time.time() + timeout
+        while True:
+            for selector in self.CHECKIN_BUTTON_SELECTORS:
+                button = page.locator(selector).first
+                try:
+                    if button.is_visible() and button.is_enabled():
+                        return button
+                except PlaywrightError:
+                    continue
+            if time.time() >= deadline:
+                return None
+            time.sleep(0.5)
+
+    def _is_signed(self, page: Page) -> bool:
+        """判断页面当前是否处于「已签到」状态。"""
+        try:
+            page_text = page.inner_text("body")
+        except PlaywrightError:
+            page_text = ""
+
+        if any(text in page_text for text in self.SIGNED_TEXTS):
+            return True
+
+        # 签到按钮仍可点击时，说明今日尚未签到，避免被页面其他文案误判
+        if self._find_checkin_button(page, timeout=0) is not None:
+            return False
+
+        # 按钮已消失或不可点击（disabled），再用泛化文案确认
+        return any(text in page_text for text in self.SIGNED_HINTS)
+
+    def _wait_for_signed_state(self, page: Page, timeout: float = 15) -> bool:
+        """在超时时间内轮询等待页面进入「已签到」状态。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self._is_signed(page):
+                return True
+            time.sleep(0.5)
         return False
